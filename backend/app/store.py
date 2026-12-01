@@ -12,23 +12,42 @@ from app.seed import SEED_ROWS
 
 class Store:
     def __init__(self):
-        self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # An empty file is not a database until the schema has run, so tracking
+        # the initialised paths avoids reopening it for every request.  The path
+        # is resolved on each access so tests can redirect it with the
+        # environment variable after the process has started.
+        self._prepared: set[str] = set()
         self.active = ContextVar("workbench_transaction", default=None)
         with closing(self.connect()) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
-            )
-            db.executemany(
-                "INSERT OR IGNORE INTO modules VALUES (?,?)",
-                [
-                    (name, json.dumps(rows, ensure_ascii=False))
-                    for name, rows in SEED_ROWS.items()
-                ],
-            )
+            self._ensure_schema(db)
+
+    @property
+    def path(self) -> Path:
+        resolved = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        return resolved
+
+    @staticmethod
+    def _ensure_schema(db):
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
+        )
+        db.executemany(
+            "INSERT OR IGNORE INTO modules VALUES (?,?)",
+            [
+                (name, json.dumps(rows, ensure_ascii=False))
+                for name, rows in SEED_ROWS.items()
+            ],
+        )
 
     def connect(self):
-        return sqlite3.connect(self.path, timeout=10)
+        key = str(self.path)
+        conn = sqlite3.connect(self.path, timeout=10)
+        if key not in self._prepared:
+            with conn:
+                self._ensure_schema(conn)
+            self._prepared.add(key)
+        return conn
 
     @contextmanager
     def edit(self, module):
